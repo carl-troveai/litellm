@@ -247,3 +247,219 @@ async def test_blob_cache_async_set_cache_pipeline(mock_azure_dependencies):
         cache.async_container_client.upload_blob.assert_any_call(
             *expected_call[0], **expected_call[1]
         )
+
+
+class _Clock:
+    """Moves the clock the cache expiry reads without touching the rest of the process."""
+
+    def __init__(self) -> None:
+        self._real = time.time
+        self.offset = 0.0
+
+    def time(self) -> float:
+        return self._real() + self.offset
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
+    from importlib import import_module
+
+    fake: Final = _Clock()
+    monkeypatch.setattr(import_module("litellm.caching.base_cache"), "time", fake)
+    return fake
+
+
+@pytest.fixture
+def blob_container(mock_azure_dependencies: dict[str, MagicMock]) -> dict[str, str]:
+    """An in-memory container behind both clients that keeps Azure's overwrite and etag rules."""
+    from azure.core import MatchConditions
+    from azure.core.exceptions import ResourceExistsError, ResourceModifiedError, ResourceNotFoundError
+
+    store: Final[dict[str, str]] = {}
+    versions: Final[dict[str, int]] = {}
+
+    def upload_blob(
+        key: str,
+        value: str,
+        overwrite: bool = False,
+        etag: str | None = None,
+        match_condition: MatchConditions | None = None,
+    ) -> None:
+        if key in store and not overwrite:
+            raise ResourceExistsError(key)
+        if match_condition == MatchConditions.IfNotModified and etag != str(versions.get(key)):
+            raise ResourceModifiedError(key)
+        store[key] = value
+        versions[key] = versions.get(key, 0) + 1
+
+    def download_blob(key: str) -> MagicMock:
+        if key not in store:
+            raise ResourceNotFoundError(key)
+        blob: Final = MagicMock()
+        blob.readall.return_value = store[key].encode()
+        blob.properties.etag = str(versions.get(key))
+        return blob
+
+    async def async_download_blob(key: str) -> AsyncMock:
+        blob: Final = AsyncMock()
+        blob.readall.return_value = download_blob(key).readall.return_value
+        return blob
+
+    container: Final = mock_azure_dependencies["container_client"]
+    container.upload_blob.side_effect = upload_blob
+    container.download_blob.side_effect = download_blob
+    async_container: Final = mock_azure_dependencies["async_container_client"]
+    async_container.upload_blob.side_effect = upload_blob
+    async_container.download_blob.side_effect = async_download_blob
+    return store
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [True, False])
+async def test_blob_cache_stops_serving_entry_after_ttl(
+    blob_container: dict[str, str], clock: _Clock, sync: bool
+) -> None:
+    cache: Final = AzureBlobCache("https://my-test-host", "test-container")
+    entry: Final = {"timestamp": 1.0, "response": "old"}
+
+    async def write(value: dict[str, object], **kwargs: object) -> None:
+        if sync:
+            cache.set_cache("key", value, **kwargs)
+        else:
+            await cache.async_set_cache("key", value, **kwargs)
+
+    async def read() -> object:
+        return cache.get_cache("key") if sync else await cache.async_get_cache("key")
+
+    await write(entry, ttl=10)
+    # older readers see the entry's own fields where they were, plus one expiry field they ignore
+    stored: Final = json.loads(blob_container["key"])
+    assert {k: v for k, v in stored.items() if k != "litellm_cache_expires_at"} == entry
+
+    clock.offset = 9
+    assert await read() == entry
+    clock.offset = 10
+    assert await read() is None
+
+    replacement: Final = {"timestamp": 2.0, "response": "new"}
+    await write(replacement, ttl=10)
+    assert await read() == replacement
+
+
+def test_blob_cache_sync_write_without_ttl_replaces_expired_entry(
+    blob_container: dict[str, str], clock: _Clock
+) -> None:
+    cache: Final = AzureBlobCache("https://my-test-host", "test-container")
+    cache.set_cache("key", {"timestamp": 1.0, "response": "old"}, ttl=10)
+    cache.set_cache("key", {"timestamp": 2.0, "response": "still old"})
+    assert cache.get_cache("key") == {"timestamp": 1.0, "response": "old"}
+
+    clock.offset = 10
+    cache.set_cache("key", {"timestamp": 3.0, "response": "new"})
+    assert cache.get_cache("key") == {"timestamp": 3.0, "response": "new"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [True, False])
+async def test_blob_cache_serves_entries_without_ttl(
+    blob_container: dict[str, str], clock: _Clock, sync: bool
+) -> None:
+    cache: Final = AzureBlobCache("https://my-test-host", "test-container")
+    entry: Final = {"timestamp": 1.0, "response": "kept"}
+    blob_container["stored-before-upgrade"] = json.dumps(entry)
+    if sync:
+        cache.set_cache("written-without-ttl", entry)
+    else:
+        await cache.async_set_cache("written-without-ttl", entry)
+    assert json.loads(blob_container["written-without-ttl"]) == entry
+
+    clock.offset = 10**9
+    for key in ("stored-before-upgrade", "written-without-ttl"):
+        assert (cache.get_cache(key) if sync else await cache.async_get_cache(key)) == entry
+
+
+async def _wait_for_write(store: dict[str, str], answer: str) -> None:
+    """Cache writes can run in the background; wait until the answer just served is in the container."""
+    import asyncio
+
+    deadline: Final = asyncio.get_event_loop().time() + 10
+    while asyncio.get_event_loop().time() < deadline:
+        if any(answer in value for value in store.values()):
+            return
+        await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [True, False])
+@pytest.mark.parametrize("ttl_on", ["cache", "request"])
+async def test_blob_response_cache_calls_model_again_after_ttl(
+    blob_container: dict[str, str], clock: _Clock, sync: bool, ttl_on: str
+) -> None:
+    import litellm
+    from litellm.caching import Cache
+
+    litellm.cache = Cache(
+        type="azure-blob",
+        azure_account_url="https://my-test-host",
+        azure_blob_container="test-container",
+        ttl=10 if ttl_on == "cache" else None,
+    )
+    request: Final = {
+        "model": "gpt-3.5-turbo",
+        "messages": [{"role": "user", "content": f"azure blob ttl {sync} {ttl_on}"}],
+        "caching": True,
+        **({"cache": {"ttl": 10}} if ttl_on == "request" else {}),
+    }
+
+    async def ask(answer: str) -> str:
+        response: Final = (
+            litellm.completion(**request, mock_response=answer)
+            if sync
+            else await litellm.acompletion(**request, mock_response=answer)
+        )
+        content: Final = response.choices[0].message.content
+        await _wait_for_write(blob_container, content)
+        return content
+
+    try:
+        assert await ask("first") == "first"
+        assert await ask("second") == "first"
+        clock.offset = 11
+        assert await ask("third") == "third"
+        assert await ask("fourth") == "third"
+    finally:
+        litellm.cache = None
+        litellm.success_callback = []
+        litellm._async_success_callback = []
+
+
+@pytest.mark.asyncio
+async def test_blob_embedding_cache_replaces_expired_list_inputs(
+    blob_container: dict[str, str], clock: _Clock
+) -> None:
+    from litellm.caching import Cache
+    from litellm.types.utils import Embedding, EmbeddingResponse
+
+    cache: Final = Cache(
+        type="azure-blob", azure_account_url="https://my-test-host", azure_blob_container="test-container", ttl=10
+    )
+    inputs: Final = ["alpha", "beta"]
+
+    def response(scale: float) -> EmbeddingResponse:
+        return EmbeddingResponse(
+            model="text-embedding-ada-002",
+            data=[Embedding(embedding=[scale * (i + 1)], index=i, object="embedding") for i in range(len(inputs))],
+        )
+
+    async def cached_embeddings() -> list[object]:
+        results: Final = [await cache.async_get_cache(model="text-embedding-ada-002", input=item) for item in inputs]
+        return [None if result is None else result["embedding"] for result in results]
+
+    await cache.async_add_cache_pipeline(response(1.0), model="text-embedding-ada-002", input=inputs)
+    assert await cached_embeddings() == [[1.0], [2.0]]
+
+    clock.offset = 11
+    assert await cached_embeddings() == [None, None]
+
+    await cache.async_add_cache_pipeline(response(10.0), model="text-embedding-ada-002", input=inputs)
+    assert await cached_embeddings() == [[10.0], [20.0]]
