@@ -9,8 +9,10 @@ Has 4 methods:
 """
 
 import json
+import math
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from typing import Final
 
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
@@ -28,6 +30,51 @@ def response_cache_entry_is_fresh(entry: object, max_age: float | None = None) -
     if isinstance(stored_ttl, int) and age >= stored_ttl:
         return False
     return not (max_age is not None and age > max_age)
+
+
+STORED_ENTRY_EXPIRES_AT_KEY: Final = "litellm_cache_expires_at"
+STORED_ENTRY_VALUE_KEY: Final = "litellm_cache_value"
+
+
+def _ttl_seconds(ttl: object) -> float | None:
+    if isinstance(ttl, bool) or not isinstance(ttl, (int, float, str)):
+        return None
+    try:
+        seconds: Final = float(ttl)
+    except ValueError:
+        return None
+    return seconds if math.isfinite(seconds) else None
+
+
+def entry_with_expiry(value: object, ttl: object) -> object:
+    """Wrap `value` with its expiry time, for object stores (GCS, Azure Blob) without a native per-object TTL."""
+    seconds: Final = _ttl_seconds(ttl)
+    if seconds is None:
+        return value
+    return {STORED_ENTRY_EXPIRES_AT_KEY: time.time() + seconds, STORED_ENTRY_VALUE_KEY: value}
+
+
+def _expiring_entry(stored: object) -> Mapping[str, object] | None:
+    fields: Final = as_str_mapping(stored)
+    if fields is None or STORED_ENTRY_EXPIRES_AT_KEY not in fields or STORED_ENTRY_VALUE_KEY not in fields:
+        return None
+    return fields
+
+
+def stored_entry_expired(stored: object) -> bool:
+    fields: Final = _expiring_entry(stored)
+    if fields is None:
+        return False
+    expires_at: Final = fields[STORED_ENTRY_EXPIRES_AT_KEY]
+    return isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)) or time.time() >= expires_at
+
+
+def unexpired_entry_value(stored: object) -> object | None:
+    """Unwrap a value written by `entry_with_expiry`, or None once it expired. Other values are returned as stored."""
+    fields: Final = _expiring_entry(stored)
+    if fields is None:
+        return stored
+    return None if stored_entry_expired(fields) else fields[STORED_ENTRY_VALUE_KEY]
 
 
 def semantic_cache_entry_text(value: object) -> str:

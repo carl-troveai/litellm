@@ -181,3 +181,165 @@ async def test_gcs_cache_completion_hit_and_param_sensitivity(mock_gcs_dependenc
         litellm._async_success_callback = []
 
 
+class _Clock:
+    def __init__(self, now: float) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    import time
+
+    current = _Clock(1000.0)
+    monkeypatch.setattr(time, "time", current)
+    return current
+
+
+@pytest.fixture
+def gcs_store(mock_gcs_dependencies):
+    """Back the mocked GCS httpx clients with a dict so writes can be read back."""
+    from urllib.parse import parse_qs, unquote, urlparse
+
+    store = {}
+
+    def _post(url, data=None, **kwargs):
+        store[unquote(parse_qs(urlparse(url).query)["name"][0])] = data
+        response = MagicMock()
+        response.status_code = 200
+        return response
+
+    def _get(url, **kwargs):
+        object_name = unquote(url.split("/o/")[-1].split("?")[0])
+        response = MagicMock()
+        response.status_code = 200 if object_name in store else 404
+        response.text = store.get(object_name, "not found")
+        return response
+
+    mock_gcs_dependencies["sync_client"].post.side_effect = _post
+    mock_gcs_dependencies["sync_client"].get.side_effect = _get
+    mock_gcs_dependencies["async_client"].post.side_effect = _post
+    mock_gcs_dependencies["async_client"].get.side_effect = _get
+    return store
+
+
+def test_gcs_cache_sync_entry_expires_after_ttl_and_is_replaced(gcs_store, clock):
+    cache = GCSCache(bucket_name="test-bucket")
+    cache.set_cache("key", {"response": "old"}, ttl=10)
+
+    clock.now = 1009.0
+    assert cache.get_cache("key") == {"response": "old"}
+
+    clock.now = 1010.0
+    assert cache.get_cache("key") is None
+
+    cache.set_cache("key", {"response": "new"}, ttl=10)
+    assert cache.get_cache("key") == {"response": "new"}
+    clock.now = 1019.0
+    assert cache.get_cache("key") == {"response": "new"}
+
+
+@pytest.mark.asyncio
+async def test_gcs_cache_async_entry_expires_after_ttl_and_is_replaced(gcs_store, clock):
+    cache = GCSCache(bucket_name="test-bucket")
+    await cache.async_set_cache("key", {"response": "old"}, ttl=10)
+
+    clock.now = 1009.0
+    assert await cache.async_get_cache("key") == {"response": "old"}
+
+    clock.now = 1010.0
+    assert await cache.async_get_cache("key") is None
+
+    await cache.async_set_cache("key", {"response": "new"}, ttl=10)
+    assert await cache.async_get_cache("key") == {"response": "new"}
+
+
+@pytest.mark.asyncio
+async def test_gcs_cache_pipeline_entries_expire_after_ttl(gcs_store, clock):
+    cache = GCSCache(bucket_name="test-bucket")
+    await cache.async_set_cache_pipeline([("a", {"embedding": [1]}), ("b", {"embedding": [2]})], ttl=5)
+
+    assert await cache.async_get_cache("a") == {"embedding": [1]}
+    assert cache.get_cache("b") == {"embedding": [2]}
+
+    clock.now = 1005.0
+    assert await cache.async_get_cache("a") is None
+    assert cache.get_cache("b") is None
+
+
+@pytest.mark.asyncio
+async def test_gcs_cache_entries_without_ttl_never_expire(gcs_store, clock):
+    cache = GCSCache(bucket_name="test-bucket")
+    cache.set_cache("written", {"response": "kept"})
+    gcs_store["legacy"] = '{"timestamp": 1.0, "response": "legacy"}'
+
+    clock.now = 10_000_000.0
+    assert cache.get_cache("written") == {"response": "kept"}
+    assert await cache.async_get_cache("written") == {"response": "kept"}
+    assert cache.get_cache("legacy") == {"timestamp": 1.0, "response": "legacy"}
+    assert await cache.async_get_cache("legacy") == {"timestamp": 1.0, "response": "legacy"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ttl_source", ["cache", "request"])
+@pytest.mark.parametrize("sync", [True, False])
+async def test_gcs_response_cache_follows_ttl(gcs_store, clock, ttl_source, sync):
+    from litellm.caching import Cache
+
+    cache = Cache(type="gcs", gcs_bucket_name="test-bucket", ttl=10 if ttl_source == "cache" else None)
+    request = {
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": "hi"}],
+        **({"cache": {"ttl": 10}} if ttl_source == "request" else {}),
+    }
+
+    async def add(response):
+        if sync:
+            cache.add_cache({"id": response}, **request)
+        else:
+            await cache.async_add_cache({"id": response}, **request)
+
+    async def get():
+        return cache.get_cache(**request) if sync else await cache.async_get_cache(**request)
+
+    await add("old")
+    clock.now = 1009.0
+    assert await get() == {"id": "old"}
+
+    clock.now = 1010.0
+    assert await get() is None
+
+    await add("new")
+    clock.now = 1015.0
+    assert await get() == {"id": "new"}
+
+
+@pytest.mark.asyncio
+async def test_gcs_embedding_cache_list_input_follows_ttl(gcs_store, clock):
+    from litellm.caching import Cache
+    from litellm.types.utils import EmbeddingResponse
+
+    cache = Cache(type="gcs", gcs_bucket_name="test-bucket", ttl=10)
+    inputs = ["first", "second"]
+    result = EmbeddingResponse(
+        model="text-embedding-3-small",
+        data=[
+            {"object": "embedding", "index": 0, "embedding": [0.1]},
+            {"object": "embedding", "index": 1, "embedding": [0.2]},
+        ],
+    )
+    await cache.async_add_cache_pipeline(result, model="text-embedding-3-small", input=inputs)
+    assert len(gcs_store) == 2
+
+    def lookups():
+        return [cache.get_cache(model="text-embedding-3-small", input=text) for text in inputs]
+
+    clock.now = 1009.0
+    assert all(hit is not None for hit in lookups())
+    async_hits = [await cache.async_get_cache(model="text-embedding-3-small", input=text) for text in inputs]
+    assert all(hit is not None for hit in async_hits)
+
+    clock.now = 1010.0
+    assert lookups() == [None, None]
