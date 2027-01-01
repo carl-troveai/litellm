@@ -137,6 +137,62 @@ def test_s3_cache_get_cache_not_found(mock_s3_dependencies):
     assert result is None
 
 
+def test_s3_cache_get_cache_access_denied_logs_error(
+    mock_s3_dependencies, caplog: pytest.LogCaptureFixture
+):
+    """A non-NoSuchKey S3 error is logged at error level with its cause, and the read returns None"""
+    import logging
+
+    import botocore.exceptions
+
+    cache = S3Cache("test-bucket")
+    cache.s3_client.get_object.side_effect = botocore.exceptions.ClientError(
+        {"Error": {"Code": "AccessDenied", "Message": "Access Denied"}}, "GetObject"
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="LiteLLM"):
+        result = cache.get_cache("test_key")
+
+    assert result is None
+    error_messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "LiteLLM" and record.levelno == logging.ERROR
+    ]
+    assert len(error_messages) == 1
+    assert "AccessDenied" in error_messages[0]
+
+
+def test_s3_cache_get_cache_no_such_key_logs_only_debug(
+    mock_s3_dependencies, caplog: pytest.LogCaptureFixture
+):
+    """A missing key is logged only at debug level, not as an error"""
+    import logging
+
+    import botocore.exceptions
+
+    cache = S3Cache("test-bucket")
+    cache.s3_client.get_object.side_effect = botocore.exceptions.ClientError(
+        {"Error": {"Code": "NoSuchKey", "Message": "The specified key does not exist."}},
+        "GetObject",
+    )
+
+    with caplog.at_level(logging.DEBUG, logger="LiteLLM"):
+        result = cache.get_cache("missing_key")
+
+    assert result is None
+    s3_records = [
+        record
+        for record in caplog.records
+        if record.name == "LiteLLM" and "S3" in record.getMessage()
+    ]
+    assert any(
+        record.levelno == logging.DEBUG and "missing_key" in record.getMessage()
+        for record in s3_records
+    )
+    assert all(record.levelno < logging.WARNING for record in s3_records)
+
+
 def test_s3_key_transformation():
     """Test the _to_s3_key method for key transformation"""
     cache = S3Cache("test-bucket")

@@ -155,12 +155,15 @@ class S3Cache(BaseCache):
 
             return cached_response
         except botocore.exceptions.ClientError as e:
-            if e.response["Error"]["Code"] == "NoSuchKey":
+            if e.response.get("Error", {}).get("Code") == "NoSuchKey":
                 verbose_logger.debug("S3 Cache: The specified key '%s' does not exist in the S3 bucket.", key)
                 return None
+            verbose_logger.error("S3 Caching: get_cache() - Got exception from S3: %s", e)
+            return None
 
         except Exception as e:
             verbose_logger.error("S3 Caching: get_cache() - Got exception from S3: %s", e)
+            return None
 
     async def async_get_cache(self, key: str, **kwargs: object) -> object:
         """
