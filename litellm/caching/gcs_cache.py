@@ -18,7 +18,7 @@ from litellm.llms.custom_httpx.http_handler import (
     httpxSpecialProvider,
 )
 
-from .base_cache import BaseCache
+from .base_cache import BaseCache, unexpired_cache_value, with_cache_expiry
 
 _DECODED_JSON: Final = TypeAdapter(object)
 
@@ -51,7 +51,7 @@ class GCSCache(BaseCache):
             object_name: Final = self.key_prefix + key
             bucket_name: Final = self.bucket_name
             url = f"https://storage.googleapis.com/upload/storage/v1/b/{bucket_name}/o?uploadType=media&name={quote(object_name, safe='')}"
-            data: Final = json.dumps(value)
+            data: Final = json.dumps(with_cache_expiry(value, kwargs.get("ttl")))
             self.sync_client.post(url=url, data=data, headers=headers)
         except Exception as e:
             print_verbose(f"GCS Caching: set_cache() - Got exception from GCS: {e}")
@@ -62,7 +62,7 @@ class GCSCache(BaseCache):
             object_name: Final = self.key_prefix + key
             bucket_name: Final = self.bucket_name
             url = f"https://storage.googleapis.com/upload/storage/v1/b/{bucket_name}/o?uploadType=media&name={quote(object_name, safe='')}"
-            data: Final = json.dumps(value)
+            data: Final = json.dumps(with_cache_expiry(value, kwargs.get("ttl")))
             await self.async_client.post(url=url, data=data, headers=headers)
         except Exception as e:
             print_verbose(f"GCS Caching: async_set_cache() - Got exception from GCS: {e}")
@@ -75,7 +75,7 @@ class GCSCache(BaseCache):
             url = f"https://storage.googleapis.com/storage/v1/b/{bucket_name}/o/{quote(object_name, safe='')}?alt=media"
             response: Final = self.sync_client.get(url=url, headers=headers)
             if response.status_code == 200:
-                cached_response: Final = _DECODED_JSON.validate_python(json.loads(response.text))
+                cached_response: Final = unexpired_cache_value(_DECODED_JSON.validate_python(json.loads(response.text)))
                 verbose_logger.debug(
                     "Got GCS Cache: key: %s, cached_response %s. Type Response %s",
                     key,
@@ -95,7 +95,7 @@ class GCSCache(BaseCache):
             url = f"https://storage.googleapis.com/storage/v1/b/{bucket_name}/o/{quote(object_name, safe='')}?alt=media"
             response: Final = await self.async_client.get(url=url, headers=headers)
             if response.status_code == 200:
-                return _DECODED_JSON.validate_python(json.loads(response.text))
+                return unexpired_cache_value(_DECODED_JSON.validate_python(json.loads(response.text)))
             return None
         except Exception as e:
             verbose_logger.error("GCS Caching: async_get_cache() - Got exception from GCS: %s", e)

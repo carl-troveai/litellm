@@ -17,9 +17,16 @@ from typing import Final
 from pydantic import TypeAdapter
 
 from litellm._logging import print_verbose, verbose_logger
+from litellm.constants import CACHE_ENTRY_EXPIRES_AT_KEY
 from litellm.litellm_core_utils.core_helpers import as_str_mapping
 
-from .base_cache import BaseCache, response_cache_entry_is_fresh
+from .base_cache import (
+    BaseCache,
+    cache_entry_has_expired,
+    response_cache_entry_is_fresh,
+    unexpired_cache_value,
+    with_cache_expiry,
+)
 
 _DECODED_BLOB: Final = TypeAdapter(object)
 
@@ -50,10 +57,13 @@ class AzureBlobCache(BaseCache):
         from azure.core.exceptions import ResourceExistsError
 
         print_verbose(f"LiteLLM SET Cache - Azure Blob. Key={key}. Value={value}")
-        serialized_value: Final = json.dumps(value)
-        fields: Final = as_str_mapping(value)
+        stored_value: Final = with_cache_expiry(value, kwargs.get("ttl"))
+        serialized_value: Final = json.dumps(stored_value)
+        fields: Final = as_str_mapping(stored_value)
         try:
-            if fields is not None and isinstance(fields.get("response_cache_ttl"), int):
+            if fields is not None and (
+                isinstance(fields.get("response_cache_ttl"), int) or CACHE_ENTRY_EXPIRES_AT_KEY in fields
+            ):
                 self.container_client.upload_blob(key, serialized_value, overwrite=True)
             else:
                 try:
@@ -69,10 +79,9 @@ class AzureBlobCache(BaseCache):
 
         blob: Final = self.container_client.download_blob(key)
         stored: Final = as_str_mapping(_DECODED_BLOB.validate_python(json.loads(blob.readall())))
-        if (
-            stored is not None
-            and isinstance(stored.get("response_cache_ttl"), int)
-            and not response_cache_entry_is_fresh(stored)
+        if stored is not None and (
+            cache_entry_has_expired(stored)
+            or (isinstance(stored.get("response_cache_ttl"), int) and not response_cache_entry_is_fresh(stored))
         ):
             self.container_client.upload_blob(
                 key,
@@ -84,7 +93,7 @@ class AzureBlobCache(BaseCache):
 
     async def async_set_cache(self, key: object, value: object, **kwargs: object) -> None:
         print_verbose(f"LiteLLM SET Cache - Azure Blob. Key={key}. Value={value}")
-        serialized_value: Final = json.dumps(value)
+        serialized_value: Final = json.dumps(with_cache_expiry(value, kwargs.get("ttl")))
         try:
             await self.async_container_client.upload_blob(key, serialized_value, overwrite=True)
         except Exception as e:
@@ -98,7 +107,7 @@ class AzureBlobCache(BaseCache):
             print_verbose(f"Get Azure Blob Cache: key: {key}")
             as_bytes: Final = self.container_client.download_blob(key).readall()
             as_str: Final = as_bytes.decode("utf-8")
-            cached_response: Final = _DECODED_BLOB.validate_python(json.loads(as_str))
+            cached_response: Final = unexpired_cache_value(_DECODED_BLOB.validate_python(json.loads(as_str)))
 
             verbose_logger.debug(
                 "Got Azure Blob Cache: key: %s, cached_response %s. Type Response %s",
@@ -119,7 +128,7 @@ class AzureBlobCache(BaseCache):
             blob: Final = await self.async_container_client.download_blob(key)
             as_bytes: Final = await blob.readall()
             as_str: Final = as_bytes.decode("utf-8")
-            cached_response: Final = _DECODED_BLOB.validate_python(json.loads(as_str))
+            cached_response: Final = unexpired_cache_value(_DECODED_BLOB.validate_python(json.loads(as_str)))
             verbose_logger.debug(
                 "Got Azure Blob Cache: key: %s, cached_response %s. Type Response %s",
                 key,
