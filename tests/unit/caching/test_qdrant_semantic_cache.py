@@ -2,12 +2,11 @@ import json
 import sys
 import types
 from typing import Final
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
-
 
 
 def test_qdrant_semantic_cache_initialization(monkeypatch):
@@ -49,17 +48,22 @@ def test_qdrant_semantic_cache_initialization(monkeypatch):
         assert qdrant_cache.qdrant_api_key == "test_key"
         assert qdrant_cache.similarity_threshold == 0.8
         assert qdrant_cache.embedding_max_input_tokens == 512
-        mock_sync_client_instance.put.assert_called_once_with(
-            url="http://test.qdrant.local/collections/test_collection/index",
-            headers={
-                "Content-Type": "application/json",
-                "api-key": "test_key",
-            },
-            json={
-                "field_name": QdrantSemanticCache.CACHE_KEY_FIELD_NAME,
-                "field_schema": "keyword",
-            },
-        )
+        index_url = "http://test.qdrant.local/collections/test_collection/index"
+        headers = {"Content-Type": "application/json", "api-key": "test_key"}
+        assert mock_sync_client_instance.put.call_args_list == [
+            call(
+                url=index_url,
+                headers=headers,
+                params={"wait": "true"},
+                json={"field_name": QdrantSemanticCache.CACHE_KEY_FIELD_NAME, "field_schema": "keyword"},
+            ),
+            call(
+                url=index_url,
+                headers=headers,
+                params={"wait": "true"},
+                json={"field_name": "litellm_cache_expires_at", "field_schema": "float"},
+            ),
+        ]
 
     # Test initialization with missing similarity_threshold
     with pytest.raises(Exception, match="similarity_threshold must be provided"):
@@ -135,14 +139,12 @@ def test_qdrant_semantic_cache_get_cache_hit():
 
             # Verify search was called
             qdrant_cache.sync_client.post.assert_called()
-            assert qdrant_cache.sync_client.post.call_args.kwargs["json"]["filter"] == {
-                "must": [
-                    {
-                        "key": QdrantSemanticCache.CACHE_KEY_FIELD_NAME,
-                        "match": {"value": "test_key"},
-                    }
-                ]
-            }
+            assert qdrant_cache.sync_client.post.call_args.kwargs["json"]["filter"]["must"] == [
+                {
+                    "key": QdrantSemanticCache.CACHE_KEY_FIELD_NAME,
+                    "match": {"value": "test_key"},
+                }
+            ]
 
 
 def test_qdrant_semantic_cache_rejects_unscoped_cache_hit():
@@ -215,7 +217,7 @@ def test_qdrant_semantic_cache_payload_index_failure_is_non_blocking():
     response.text = "bad index"
     qdrant_cache.sync_client.put.return_value = response
 
-    qdrant_cache._ensure_cache_key_payload_index()
+    qdrant_cache._ensure_payload_index(qdrant_cache.CACHE_KEY_FIELD_NAME, "keyword")
 
     qdrant_cache.sync_client.put.assert_called_once()
 
@@ -230,7 +232,7 @@ def test_qdrant_semantic_cache_payload_index_exception_is_non_blocking():
     qdrant_cache.sync_client = MagicMock()
     qdrant_cache.sync_client.put.side_effect = Exception("boom")
 
-    qdrant_cache._ensure_cache_key_payload_index()
+    qdrant_cache._ensure_payload_index(qdrant_cache.CACHE_KEY_FIELD_NAME, "keyword")
 
     qdrant_cache.sync_client.put.assert_called_once()
 
@@ -450,16 +452,12 @@ async def test_qdrant_semantic_cache_async_get_cache_hit():
 
             # Verify async search was called
             qdrant_cache.async_client.post.assert_called()
-            assert qdrant_cache.async_client.post.call_args.kwargs["json"][
-                "filter"
-            ] == {
-                "must": [
-                    {
-                        "key": QdrantSemanticCache.CACHE_KEY_FIELD_NAME,
-                        "match": {"value": "test_key"},
-                    }
-                ]
-            }
+            assert qdrant_cache.async_client.post.call_args.kwargs["json"]["filter"]["must"] == [
+                {
+                    "key": QdrantSemanticCache.CACHE_KEY_FIELD_NAME,
+                    "match": {"value": "test_key"},
+                }
+            ]
 
 
 @pytest.mark.asyncio
@@ -1097,3 +1095,103 @@ async def test_qdrant_entries_are_stored_as_json_so_a_large_hit_is_not_parsed_as
     assert json.loads(stored) == entry
     assert cache._get_cache_logic(stored) == entry
     assert cache._get_cache_logic(str(entry)) == entry, "an entry an older proxy wrote must still be a hit"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", (False, True))
+@pytest.mark.parametrize("cache_ttl, request_ttl", [(5, None), (5, 2), (None, 2), (None, None)])
+async def test_qdrant_response_cache_ttl(use_async, cache_ttl, request_ttl, monkeypatch):
+    import asyncio
+
+    import litellm
+    from litellm.caching import base_cache, qdrant_semantic_cache
+    from litellm.caching.caching import Cache
+    from litellm.constants import CACHE_ENTRY_EXPIRES_AT_KEY
+    from litellm.types.caching import LiteLLMCacheType
+
+    now = 1_700_000_000.0
+    clock = types.SimpleNamespace(time=lambda: now)
+    monkeypatch.setattr(base_cache, "time", clock)
+    monkeypatch.setattr(qdrant_semantic_cache, "time", clock)
+    backend, _ = _mock_qdrant_get_cache_result([])
+    cache = Cache(type=LiteLLMCacheType.QDRANT_SEMANTIC, ttl=cache_ttl, _backend=backend)
+    monkeypatch.setattr(litellm, "cache", cache)
+    points = []
+    loop = asyncio.get_running_loop()
+    written = asyncio.Event()
+
+    def upsert(*, json, **kwargs):
+        points.extend(json["points"])
+        loop.call_soon_threadsafe(written.set)
+
+    def search(*, json, **kwargs):
+        filters = json["filter"]
+        (scope,) = filters["must"]
+        # Keep the older point ranked first on ties, so it would hide the new
+        # answer if expiry were checked only after a limit=1 search.
+        results = []
+        for point in points:
+            payload = point["payload"]
+            if payload.get(scope["key"]) != scope["match"]["value"]:
+                continue
+            if any(
+                condition["key"] in payload and payload[condition["key"]] <= condition["range"]["lte"]
+                for condition in filters.get("must_not", [])
+            ):
+                continue
+            results.append({"score": 1.0, "payload": payload})
+        return MagicMock(json=lambda: {"result": results[: json["limit"]]})
+
+    embedding = {"data": [{"embedding": [0.1, 0.2]}]}
+    backend._get_embedding = MagicMock(return_value=embedding)
+    backend._get_async_embedding = AsyncMock(return_value=embedding)
+    backend.sync_client.put.side_effect = upsert
+    backend.sync_client.post.side_effect = search
+    backend.async_client = AsyncMock()
+    backend.async_client.put.side_effect = upsert
+    backend.async_client.post.side_effect = search
+    request = {
+        "model": "gpt-3.5-turbo",
+        "messages": [{"role": "user", "content": "hi"}],
+        "caching": True,
+    }
+
+    async def ask(answer, ttl=None):
+        controls = {"cache": {"ttl": ttl}} if ttl is not None else {}
+        response = (
+            await litellm.acompletion(**request, **controls, mock_response=answer)
+            if use_async
+            else litellm.completion(**request, **controls, mock_response=answer)
+        )
+        return response.choices[0].message.content
+
+    async def wait_for_write():
+        await asyncio.wait_for(written.wait(), timeout=5)
+        written.clear()
+
+    assert await ask("old", ttl=request_ttl) == "old"
+    await wait_for_write()
+    (point,) = points
+    payload = point["payload"]
+    # Older readers still see the same JSON response envelope.
+    envelope = json.loads(payload["response"])
+    assert json.loads(envelope["response"])["choices"][0]["message"]["content"] == "old"
+    ttl = request_ttl if request_ttl is not None else cache_ttl
+    if ttl is None:
+        assert CACHE_ENTRY_EXPIRES_AT_KEY not in payload
+        now += 86_400
+        assert await ask("unused") == "old"
+        # A scoped point written by an older version may use a Python literal.
+        payload["response"] = repr(envelope)
+        assert await ask("unused") == "old"
+        return
+
+    assert payload[CACHE_ENTRY_EXPIRES_AT_KEY] == now + ttl
+    now += ttl - 0.5
+    assert await ask("unused") == "old"
+    now += 0.5
+    assert await ask("new") == "new"
+    await wait_for_write()
+    assert len(points) == 2
+    assert points[0] is point
+    assert await ask("unused") == "new"

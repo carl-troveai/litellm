@@ -11,6 +11,7 @@ Has 4 methods:
 import ast
 import asyncio
 import os
+import time
 from collections.abc import Iterable, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol
@@ -20,6 +21,7 @@ from pydantic import TypeAdapter
 import litellm
 from litellm._logging import print_verbose
 from litellm.constants import (
+    CACHE_ENTRY_EXPIRES_AT_KEY,
     QDRANT_SCALAR_QUANTILE,
     QDRANT_VECTOR_SIZE,
     SEMANTIC_CACHE_EMBEDDING_TIMEOUT_SECONDS,
@@ -44,7 +46,7 @@ from ._embedding_router import (
     resolve_embedding_timeout,
     truncate_embedding_input,
 )
-from .base_cache import BaseCache, semantic_cache_entry_text
+from .base_cache import BaseCache, cache_entry_has_expired, semantic_cache_entry_text, with_cache_expiry
 
 _WAIT_FOR_INDEXING: Final = MappingProxyType({"wait": "true"})
 _EMBEDDING_VECTOR: Final = TypeAdapter(object)
@@ -147,7 +149,6 @@ class QdrantSemanticCache(BaseCache):
             )
             self.collection_info: dict[str, object] = collection_details.json()
             print_verbose(f"Collection already exists.\nCollection details:{self.collection_info}")
-            self._ensure_cache_key_payload_index()
         else:
             quantization_params: dict[str, dict[str, object]]
             if quantization_config is None or quantization_config == "binary":
@@ -184,9 +185,11 @@ class QdrantSemanticCache(BaseCache):
                 )
                 self.collection_info = collection_details.json()
                 print_verbose(f"New collection created.\nCollection details:{self.collection_info}")
-                self._ensure_cache_key_payload_index()
             else:
                 raise Exception("Error while creating new collection")
+
+        self._ensure_payload_index(self.CACHE_KEY_FIELD_NAME, "keyword")
+        self._ensure_payload_index(CACHE_ENTRY_EXPIRES_AT_KEY, "float")
 
     def _get_cache_logic(self, cached_response: object) -> object:
         if cached_response is None:
@@ -198,33 +201,40 @@ class QdrantSemanticCache(BaseCache):
                 ast.literal_eval(cached_response)  # pyright: ignore[reportArgumentType]  # raises its own ValueError
             )
 
-    def _get_qdrant_cache_key_filter(self, key: str) -> dict[str, object]:
+    def _get_qdrant_search_filter(self, key: str) -> dict[str, object]:
         return {
             "must": [
                 {
                     "key": self.CACHE_KEY_FIELD_NAME,
                     "match": {"value": str(key)},
                 }
-            ]
+            ],
+            # Exclude expired points before taking the top hit. Points without a TTL
+            # have no expiry field and do not match the range.
+            "must_not": [{"key": CACHE_ENTRY_EXPIRES_AT_KEY, "range": {"lte": time.time()}}],
         }
 
-    def _add_cache_key_filter_to_search_data(self, data: dict[str, object], key: str) -> None:
-        data["filter"] = self._get_qdrant_cache_key_filter(key)
+    def _point_payload(self, key: object, prompt: str, value: object, ttl: object) -> object:
+        return with_cache_expiry(
+            {self.CACHE_KEY_FIELD_NAME: str(key), "text": prompt, "response": semantic_cache_entry_text(value)},
+            ttl,
+        )
 
-    def _ensure_cache_key_payload_index(self) -> None:
+    def _ensure_payload_index(self, field_name: str, field_schema: str) -> None:
         try:
             response: Final = self.sync_client.put(
                 url=f"{self.qdrant_api_base}/collections/{self.collection_name}/index",
                 headers=self.headers,
+                params=_WAIT_FOR_INDEXING,
                 json={
-                    "field_name": self.CACHE_KEY_FIELD_NAME,
-                    "field_schema": "keyword",
+                    "field_name": field_name,
+                    "field_schema": field_schema,
                 },
             )
             if response.status_code not in (200, 201):
-                print_verbose(f"Qdrant semantic-cache could not create cache-key payload index: {response.text}")
+                print_verbose(f"Qdrant semantic-cache could not create {field_name} payload index: {response.text}")
         except Exception as exc:
-            print_verbose(f"Qdrant semantic-cache could not create cache-key payload index: {exc}")
+            print_verbose(f"Qdrant semantic-cache could not create {field_name} payload index: {exc}")
 
     def _payload_matches_cache_key(self, payload: object, key: str) -> bool:
         # Pre-isolation points stored only prompt + response with no cache-key
@@ -316,11 +326,7 @@ class QdrantSemanticCache(BaseCache):
                 {
                     "id": str(uuid.uuid4()),
                     "vector": embedding,
-                    "payload": {
-                        self.CACHE_KEY_FIELD_NAME: str(key),
-                        "text": prompt,
-                        "response": semantic_cache_entry_text(value),
-                    },
+                    "payload": self._point_payload(key, prompt, value, kwargs.get("ttl")),
                 },
             ]
         }
@@ -355,8 +361,8 @@ class QdrantSemanticCache(BaseCache):
             },
             "limit": 1,
             "with_payload": True,
+            "filter": self._get_qdrant_search_filter(key),
         }
-        self._add_cache_key_filter_to_search_data(data=data, key=key)
 
         search_response: Final = self.sync_client.post(
             url=f"{self.qdrant_api_base}/collections/{self.collection_name}/points/search",
@@ -377,6 +383,11 @@ class QdrantSemanticCache(BaseCache):
         payload: Final = subscript(subscript(results, 0), "payload")
         if not self._payload_matches_cache_key(payload=payload, key=key):
             print_verbose("Qdrant semantic-cache hit did not match cache key scope")
+            kwargs.setdefault("metadata", {})["semantic-similarity"] = 0.0
+            return None
+
+        # The point may have expired while the search was in flight.
+        if cache_entry_has_expired(payload):
             kwargs.setdefault("metadata", {})["semantic-similarity"] = 0.0
             return None
 
@@ -422,11 +433,7 @@ class QdrantSemanticCache(BaseCache):
                 {
                     "id": str(uuid.uuid4()),
                     "vector": embedding,
-                    "payload": {
-                        self.CACHE_KEY_FIELD_NAME: str(key),
-                        "text": prompt,
-                        "response": semantic_cache_entry_text(value),
-                    },
+                    "payload": self._point_payload(key, prompt, value, kwargs.get("ttl")),
                 },
             ]
         }
@@ -461,8 +468,8 @@ class QdrantSemanticCache(BaseCache):
             },
             "limit": 1,
             "with_payload": True,
+            "filter": self._get_qdrant_search_filter(key),
         }
-        self._add_cache_key_filter_to_search_data(data=data, key=key)
 
         search_response: Final = await self.async_client.post(
             url=f"{self.qdrant_api_base}/collections/{self.collection_name}/points/search",
@@ -484,6 +491,11 @@ class QdrantSemanticCache(BaseCache):
         payload: Final = subscript(subscript(results, 0), "payload")
         if not self._payload_matches_cache_key(payload=payload, key=key):
             print_verbose("Qdrant semantic-cache hit did not match cache key scope")
+            kwargs.setdefault("metadata", {})["semantic-similarity"] = 0.0
+            return None
+
+        # The point may have expired while the search was in flight.
+        if cache_entry_has_expired(payload):
             kwargs.setdefault("metadata", {})["semantic-similarity"] = 0.0
             return None
 
